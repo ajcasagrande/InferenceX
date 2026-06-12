@@ -719,6 +719,54 @@ SELECT
     ttft_ms,
     tpot_ms,
     duration_ms,
+    -- Tool-result-vs-user-input signal (the original kv-cache-tester weka
+    -- fields). input_types = content-block types of the triggering input
+    -- message: a tool-result continuation -> ['tool_result'], a genuine
+    -- user/text turn -> ['text']. output_types / stop come from the response.
+    -- Shapes verified against full session-dump captures (session c5c78e34,
+    -- 1039 requests, privacy_mode=anon):
+    --   * the triggering turn is the LAST USER-role message, NOT messages[-1]
+    --     (a trailing injected system-role message follows the user turn on
+    --     ~5%% of requests and would be misread by a messages->-1 extract);
+    --   * anon redaction keeps content-block `type`s and nulls only text;
+    --     plain-STRING user content is nulled to JSON null, so jsonb 'null'
+    --     content on a user message implies a plain-string (text) input;
+    --   * the dump API camelCases keys (maxTokens/stopReason) but the DB
+    --     stores wire-format snake_case (the in-repo max_tokens filter
+    --     proves it) -> 'stop_reason' first, 'stopReason' as fallback;
+    --   * the dump's responseBody wrapper fields (ttftMs/tpotMs/statusCode/..)
+    --     all exist as dedicated columns here, so the response JSONB column
+    --     should hold the bare message object {content, stop_reason, ...};
+    --     COALESCE(response_body->'body', response_body) also tolerates a
+    --     wrapper-shaped column.
+    -- !! Only the `response_body` column NAME remains unverified against the
+    -- DB schema (request_body is confirmed in-repo). input_types relies only
+    -- on the confirmed column.
+    CASE WHEN jsonb_typeof(request_body -> 'messages') = 'array' THEN
+        (SELECT CASE jsonb_typeof(m.msg -> 'content')
+                WHEN 'array'
+                    THEN (SELECT array_agg(DISTINCT blk ->> 'type' ORDER BY blk ->> 'type')
+                            FROM jsonb_array_elements(m.msg -> 'content') AS blk)
+                WHEN 'string' THEN ARRAY['text']
+                WHEN 'null'   THEN ARRAY['text']  -- anon-redacted plain-string input
+                ELSE NULL
+                END
+           FROM jsonb_array_elements(request_body -> 'messages')
+                WITH ORDINALITY AS m(msg, ord)
+          WHERE m.msg ->> 'role' = 'user'
+          ORDER BY m.ord DESC
+          LIMIT 1)
+    ELSE NULL  -- request_body absent / messages missing: emit no signal
+    END                                                            AS input_types,
+    CASE
+        WHEN jsonb_typeof(COALESCE(response_body -> 'body', response_body) -> 'content') = 'array'
+            THEN (SELECT array_agg(DISTINCT blk ->> 'type' ORDER BY blk ->> 'type')
+                    FROM jsonb_array_elements(COALESCE(response_body -> 'body', response_body) -> 'content') AS blk)
+        ELSE NULL
+    END                                                            AS output_types,
+    COALESCE(COALESCE(response_body -> 'body', response_body) ->> 'stop_reason',
+             COALESCE(response_body -> 'body', response_body) ->> 'stopReason')
+                                                                   AS stop,
     ({EFFECTIVE_SUBAGENT_LABEL_EXPR})                               AS subagent_label,
     ({THREAD_ID_EXPR})                                              AS thread_id,
     ({CLAUDE_CODE_AGENT_ID_EXPR})                                   AS agent_id,

@@ -188,6 +188,32 @@ def effective_input_length(row: dict, block_size: int = 64) -> int:
     )
 
 
+def _content_type_fields(row: dict) -> dict:
+    """Pass through the tool-result-vs-user-input signal from the proxy row.
+
+    ``input_types`` / ``output_types`` are content-block type lists and
+    ``stop`` is the assistant stop reason. Together they let the replayer
+    distinguish a tool-result continuation (``input_types == ["tool_result"]``,
+    or preceding ``stop == "tool_use"``) from a genuine user/text turn
+    (``input_types == ["text"]``) -- the fields the original kv-cache-tester
+    weka traces carry but this converter previously dropped.
+
+    Emitted only when the source row supplies them, so older
+    sample_proxy_traces.py dumps (which lack these columns) still convert.
+    """
+    out: dict = {}
+    it = row.get("input_types")
+    if it:
+        out["input_types"] = list(it)
+    ot = row.get("output_types")
+    if ot:
+        out["output_types"] = list(ot)
+    stop = row.get("stop")
+    if stop is not None:
+        out["stop"] = stop
+    return out
+
+
 def build_normal_request(
     row: dict, hash_map: dict[str, int], think_time: float | None
 ) -> dict:
@@ -201,6 +227,7 @@ def build_normal_request(
         "hash_ids": [remap_hash(h, hash_map) for h in (row.get("hash_ids") or [])],
         "api_time": (row.get("duration_ms") or 0) / 1000.0,
     }
+    out.update(_content_type_fields(row))
     if think_time is not None:
         out["think_time"] = think_time
     return out
@@ -218,6 +245,7 @@ def build_top_request(
         "hash_ids": [remap_hash(h, hash_map) for h in (row.get("hash_ids") or [])],
         "api_time": (row.get("duration_ms") or 0) / 1000.0,
     }
+    out.update(_content_type_fields(row))
     if think_time is not None:
         out["think_time"] = think_time
     if row.get("is_streaming"):
